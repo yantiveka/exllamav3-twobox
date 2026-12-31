@@ -395,6 +395,11 @@ class Generator:
             self.visualizer = None
 
         # Defrag
+        # Two-box: the back box mirrors this page table's physical layout (every hop carries the
+        # block table); defrag moves page contents between physical pages without telling the
+        # back, which would leave its mirror stale
+        if enable_defrag and model.two_box_role is not None:
+            enable_defrag = False
         self.enable_defrag = enable_defrag
 
         # Recurrent cache. A job's recurrent state is a PairedState over the target and draft sides;
@@ -2055,6 +2060,13 @@ class Generator:
             "recurrent_history": draft_tokens is not None,
             "pinned_staging": True,
         }
+        if self.model.two_box_role == "front":
+            # Two-box: tie each compact-batch row back to its job, so the back's CMD_RESET can
+            # clear one job's KV pages without disturbing the rest of the batch
+            params["two_box_slot_ids"] = torch.tensor(
+                [job.serial_number for job in batch_jobs for _ in job.sequences],
+                dtype = torch.int32
+            )
         self._upload_arena(arena, batch_size, max_pages_batch, use_offsets, params)
         if self.prev_ids:
             params["prev_ids"] = prev_ids([seq for job in batch_jobs for seq in job.sequences], seq_kvp, self.prev_ids)

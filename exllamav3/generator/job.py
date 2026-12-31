@@ -1647,6 +1647,10 @@ class Job:
                     "inv_freq": self.alt_rope_freqs,
                     "mm_span_prefix": mm_span_prefix,
                 }
+                if self.generator.model.two_box_role == "front":
+                    # Two-box: this chunk's hop belongs to this job's slot, so the back's
+                    # CMD_RESET clears one job's KV pages without disturbing the others
+                    params["two_box_slot_ids"] = torch.tensor([self.serial_number], dtype = torch.int32)
                 gen = self.generator
                 if gen.prev_ids:
                     params["prev_ids"] = prev_ids([seq], [prefill_start], gen.prev_ids)

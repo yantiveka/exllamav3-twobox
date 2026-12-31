@@ -51,7 +51,8 @@ class Cmd(IntEnum):
 FLAG_AUTH = 0x01     # payload is followed by a 32-byte HMAC-SHA256 tag
 FLAG_RESET = 0x02    # CONTROL: reset sequence state
 FLAG_LAST = 0x04     # HOP: final prefill chunk or decode step; the back answers with TOKEN/LOGITS
-FLAG_CFG = 0x08      # HOP: payload ends with a u32 length + JSON sample configuration
+FLAG_CFG = 0x08      # HOP: payload carries a JSON sample configuration
+FLAG_META = 0x10     # HOP: payload carries batch metadata (slot ids, cache_seqlens, block_table)
 
 
 class _Raw(NamedTuple):
@@ -68,7 +69,9 @@ class Packet:
     """
     One received packet. TENSOR, HOP and LOGITS packets also carry `tensor`, materialized on
     the device the caller named in recv_packet(); a HOP carrying FLAG_CFG also carries the
-    parsed `sample_cfg`
+    parsed `sample_cfg`; a HOP carrying FLAG_META also carries the batch metadata the front
+    sent with it: `slot_ids` ([bsz] int32), `cache_seqlens` ([bsz] int32) and `block_table`
+    ([bsz, max_blocks] int32)
     """
 
     cmd: Cmd
@@ -79,6 +82,9 @@ class Packet:
     payload: bytes = b""
     tensor: torch.Tensor | None = None
     sample_cfg: dict | None = None
+    slot_ids: torch.Tensor | None = None
+    cache_seqlens: torch.Tensor | None = None
+    block_table: torch.Tensor | None = None
 
 
 class Exl3Link:
@@ -384,20 +390,51 @@ class Exl3Link:
 
 
     def send_hop(self, t: torch.Tensor, past_len: int = 0, last_step: bool = False,
-                 sample_cfg: dict | None = None):
+                 sample_cfg: dict | None = None, cache_seqlens: torch.Tensor | None = None,
+                 block_table: torch.Tensor | None = None, slot_ids: torch.Tensor | None = None):
         """
         CMD_HOP: hand a hidden state [bsz, seq_len, hidden] (bfloat16) from the front box to
         the back box. last_step marks the final prefill chunk or a decode step, so the back
-        answers with a token (sample_cfg given) or raw logits (sample_cfg None). A send that
-        hits a dead socket reconnects and resends once on the front.
+        answers with a token (sample_cfg given) or raw logits (sample_cfg None).
+
+        cache_seqlens ([bsz] int32), block_table ([bsz, max_blocks] int32) and slot_ids
+        ([bsz] int32, defaults to row indices) ride along as batch metadata when given
+        (FLAG_META), so the back updates exactly the KV slots and pages the front used - both
+        sides stay in lock-step on a batch. sample_cfg switches the back to its sampler
+        (CMD_TOKEN); without it the back returns raw logits (CMD_LOGITS).
+
+        Wire layout with the optional sections: [tensor][cfg json][meta][u32 cfg_len]
+        [u32 meta_len]; meta = [u32 max_blocks][slot_ids][cache_seqlens][block_table].
+
+        A send that hits a dead socket reconnects and resends once on the front.
         """
 
         raw = self._tensor_bytes(t)
         flags = FLAG_LAST if last_step else 0
+
+        cfg_bytes = b""
         if sample_cfg is not None:
             flags |= FLAG_CFG
-            cfg = json.dumps(sample_cfg).encode("utf-8")
-            raw = raw + struct.pack("<I", len(cfg)) + cfg
+            cfg_bytes = json.dumps(sample_cfg).encode("utf-8")
+
+        meta_bytes = b""
+        if cache_seqlens is not None and block_table is not None:
+            flags |= FLAG_META
+            bsz = t.shape[0]
+            block_table = block_table.to(torch.int32)
+            cache_seqlens = cache_seqlens.to(torch.int32)
+            if slot_ids is None:
+                slot_ids = torch.arange(bsz, dtype = torch.int32)
+            else:
+                slot_ids = slot_ids.to(torch.int32)
+            meta_bytes = struct.pack("<I", int(block_table.shape[1]))
+            meta_bytes += slot_ids.contiguous().cpu().numpy().tobytes()
+            meta_bytes += cache_seqlens.contiguous().cpu().numpy().tobytes()
+            meta_bytes += block_table.contiguous().cpu().numpy().tobytes()
+
+        if cfg_bytes or meta_bytes:
+            raw = raw + cfg_bytes + meta_bytes + struct.pack("<II", len(cfg_bytes), len(meta_bytes))
+
         bsz, seq_len, _ = t.shape
         try:
             self._send_raw(Cmd.HOP, flags, raw, bsz = bsz, seq_len = seq_len, past_len = past_len)
@@ -451,11 +488,25 @@ class Exl3Link:
                 )
                 if raw.cmd in (Cmd.TENSOR, Cmd.HOP, Cmd.LOGITS):
                     payload = raw.payload
-                    if raw.flags & FLAG_CFG:
-                        # Trailing sample configuration: [tensor bytes][u32 len][json]
-                        cfg_len = struct.unpack("<I", payload[-4:])[0]
-                        cut = len(payload) - 4 - cfg_len
-                        pkt.sample_cfg = json.loads(payload[cut : len(payload) - 4].decode("utf-8"))
+                    if raw.cmd == Cmd.HOP and (raw.flags & (FLAG_CFG | FLAG_META)):
+                        # Optional sections, self-delimiting via the 8-byte trailer:
+                        # [tensor][cfg json][meta][u32 cfg_len][u32 meta_len]
+                        cfg_len, meta_len = struct.unpack("<II", payload[-8:])
+                        cut = len(payload) - 8 - meta_len - cfg_len
+                        if raw.flags & FLAG_CFG:
+                            pkt.sample_cfg = json.loads(payload[cut : cut + cfg_len].decode("utf-8"))
+                        if raw.flags & FLAG_META:
+                            meta = payload[cut + cfg_len : cut + cfg_len + meta_len]
+                            max_blocks = struct.unpack("<I", meta[:4])[0]
+                            off = 4
+                            n = raw.bsz * 4
+                            pkt.slot_ids = torch.frombuffer(bytearray(meta[off : off + n]), dtype = torch.int32).clone()
+                            off += n
+                            pkt.cache_seqlens = torch.frombuffer(bytearray(meta[off : off + n]), dtype = torch.int32).clone()
+                            off += n
+                            pkt.block_table = torch.frombuffer(
+                                bytearray(meta[off :]), dtype = torch.int32
+                            ).view(raw.bsz, max_blocks).clone()
                         payload = payload[:cut]
                     pkt.tensor = self._materialize(payload, raw.bsz, raw.seq_len, device)
                 return pkt

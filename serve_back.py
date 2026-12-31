@@ -6,13 +6,17 @@ Loads the layers [K, N) plus the final norm and the output head of a model, dist
 over the local GPUs with the regular autosplit load, and serves them to the front box over
 the Exl3Link TCP transport (see tests/docs/TWO-BOX-ARCHITECTURE.md):
 
-  CMD_RESET   open a new dialogue - clear the KV cache
+  CMD_RESET   open a new dialogue - clear the KV pages of one slot (job), leaving the rest
+              of the batch intact
   CMD_HOP     hidden state [bsz, seq, hidden] (bfloat16) from the front:
                 flags=0       intermediate prefill chunk - fill the KV cache, no answer
                 FLAG_LAST     final chunk / decode step - run the head and answer with
                               CMD_TOKEN (4 bytes per row: the back samples with the hop's
                               temperature/top_p/top_k/seed sample_cfg) or CMD_LOGITS (the
                               full bf16 logits, debug / KL-test mode, no sample_cfg)
+                FLAG_META     batch metadata rides along: slot_ids [bsz], cache_seqlens
+                              [bsz] and block_table [bsz, max_blocks] (int32), so a batched
+                              step updates the same slots and pages on both sides
 
 The front is the single scheduler: past_len arrives with every hop and the back trusts it
 (invariant 1). The receive tensor lands on the device of layer K, not cuda:0 (invariant 2).
@@ -56,6 +60,13 @@ class BackNode:
         assert self.recv_device is not None, "back node: model.load() must run before serving"
         self.kv_position = 0
         self._block_tables = {}
+        # Mirror mode bookkeeping: the physical pages each slot (job) last touched, and which
+        # slots touch each page. Prompt-cache reuse lets two jobs share a page, so a per-slot
+        # CMD_RESET only zeroes pages no other slot still uses; and max_hop_bsz records the
+        # largest batch seen, for ops/test visibility
+        self.slot_pages = {}
+        self.page_uses = {}
+        self.max_hop_bsz = 0
         # Sampling RNG bookkeeping: a seed in the hop's sample_cfg (or the node default) is
         # applied at every dialogue boundary, so a fixed seed reproduces a dialogue while the
         # RNG keeps advancing between the steps of one dialogue
@@ -63,14 +74,38 @@ class BackNode:
         self._reseed_pending = True
 
 
+    def reset_slot(self, slot: int):
+        """
+        CMD_RESET: clear the KV pages of one slot (job), leaving the other batch rows intact.
+        Pages shared with another slot (prompt-cache reuse) survive - they are zeroed only
+        once no slot references them anymore. Stale KV beyond a restarted position is never
+        read anyway (the kernels bound reads by cache_seqlens), so this is hygiene plus the
+        diagram's per-slot clear.
+        """
+        pages = self.slot_pages.pop(slot, None)
+        if pages:
+            for p in pages:
+                users = self.page_uses.get(p)
+                if users is not None:
+                    users.discard(slot)
+                    if users:
+                        continue
+                    del self.page_uses[p]
+                for t in self.cache.get_all_tensors():
+                    t[p].zero_()
+        self._reseed_pending = True
+
+
     def reset_kv(self):
         """
-        CMD_RESET / invariant 3: drop the dialogue state. The front restarts at past_len 0, so
-        stale KV beyond the new positions is never read again; zeroing keeps the cache clean
-        for the next dialogue.
+        Invariant 3 (link loss): drop everything - the front restarts from past_len 0, so stale
+        KV beyond the new positions is never read again; zeroing keeps the cache clean for the
+        next dialogue.
         """
         self.kv_position = 0
         self._block_tables.clear()
+        self.slot_pages.clear()
+        self.page_uses.clear()
         self._reseed_pending = True
         for t in self.cache.get_all_tensors():
             t.zero_()
@@ -114,6 +149,60 @@ class BackNode:
             # same absolute positions the front used
             "positions": cache_seqlens,
         }
+
+
+    def params_mirror(self, pkt) -> dict:
+        """
+        Mirror mode (bsz > 1 batch metadata, FLAG_META): the hop carries the front's batch
+        metadata - cache_seqlens [bsz], block_table [bsz, max_blocks], slot_ids [bsz]. This
+        node's cache is sized like the front's, so the same page indices address the same
+        logical KV here: the back writes and reads exactly the slots and pages the front used,
+        and both sides stay in lock-step as jobs join and finish the batch.
+        """
+
+        cache_seqlens = pkt.cache_seqlens
+        block_table = pkt.block_table
+        total_pages = self.cache.max_num_tokens // PAGE_SIZE
+        max_idx = int(block_table.max())
+        if max_idx >= total_pages:
+            raise ValueError(
+                f"back cache: block_table references page {max_idx} but the cache holds "
+                f"{total_pages} pages; size --max-seq-len like the front's cache"
+            )
+        need = int(cache_seqlens.max()) + int(pkt.tensor.shape[1])
+        if need > self.cache.max_num_tokens:
+            raise ValueError(
+                f"back cache: a hop needs {need} tokens of context but the cache holds "
+                f"{self.cache.max_num_tokens}"
+            )
+        return {
+            "attn_mode": "flash_attn",
+            "cache": self.cache,
+            "block_table": block_table,
+            "cache_seqlens": cache_seqlens,
+            # RoPE: positions[r] is the row's start position; the kernels derive
+            # position_ids = arange(seq_len) + positions
+            "positions": cache_seqlens,
+        }
+
+
+    def _track_slots(self, pkt, bsz: int, seq_len: int):
+        """Remember which physical pages each slot (job) touched this hop, and which slots
+        touch each page, so a later per-slot CMD_RESET can clear exactly that job's KV without
+        disturbing pages another job shares or now owns"""
+        slot_ids = pkt.slot_ids
+        if slot_ids is None:
+            return
+        block_table = pkt.block_table
+        cache_seqlens = pkt.cache_seqlens
+        for r in range(bsz):
+            slot = int(slot_ids[r])
+            used = (int(cache_seqlens[r]) + seq_len + PAGE_SIZE - 1) // PAGE_SIZE
+            used = min(used, block_table.shape[1])
+            pages = self.slot_pages.setdefault(slot, set())
+            for p in block_table[r, :used].tolist():
+                pages.add(p)
+                self.page_uses.setdefault(p, set()).add(slot)
 
 
     def sample(self, logits: torch.Tensor, cfg: dict | None) -> torch.Tensor:
@@ -165,7 +254,14 @@ class BackNode:
         x = pkt.tensor
         bsz, seq_len = int(x.shape[0]), int(x.shape[1])
         past_len = int(pkt.past_len)
-        params = self.params_for(bsz, seq_len, past_len)
+        self.max_hop_bsz = max(self.max_hop_bsz, bsz)
+        if pkt.block_table is not None and pkt.cache_seqlens is not None:
+            # Mirror mode: the front's batch metadata drives the KV update
+            params = self.params_mirror(pkt)
+            self._track_slots(pkt, bsz, seq_len)
+        else:
+            # Single-row hop without metadata: the stage-2 identity layout at past_len
+            params = self.params_for(bsz, seq_len, past_len)
         if pkt.flags & FLAG_LAST:
             # Final prefill chunk or decode step: run the head on the last position. With a
             # sample_cfg the back samples and answers with CMD_TOKEN (production, 4 bytes per
@@ -187,8 +283,8 @@ class BackNode:
             pkt = self.link.recv_packet(device = self.recv_device)
             if pkt.cmd == Cmd.RESET:
                 slot = struct.unpack("<i", pkt.payload[:4])[0] if len(pkt.payload) >= 4 else 0
-                self.reset_kv()
-                print(f" -- two-box back: RESET slot {slot}, KV cache cleared")
+                self.reset_slot(slot)
+                print(f" -- two-box back: RESET slot {slot}, its KV pages cleared")
             elif pkt.cmd == Cmd.HOP:
                 self.handle_hop(pkt)
             # Anything else (PONG, stray CONTROL) is ignored

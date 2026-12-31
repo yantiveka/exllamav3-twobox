@@ -553,7 +553,10 @@ class Model(Model_TPMixin, Model_LSMixin):
         params["two_box_sample_cfg"], raw logits (CMD_LOGITS) otherwise. A hop at past_len 0
         opens a new dialogue and resets the back's KV cache (CMD_RESET), per the architecture's
         sequence diagram. past_len comes from params["past_len"] or params["cache_seqlens"],
-        the front being the single scheduler of positions (invariant 1).
+        the front being the single scheduler of positions (invariant 1); params["cache_seqlens"]
+        and params["block_table"] ride along as batch metadata (FLAG_META) so a batched step
+        updates the same slots and pages on both sides, and params["two_box_slot_ids"] ties
+        rows back to jobs for the back's per-slot CMD_RESET.
         """
 
         from ..net.link import Cmd
@@ -572,12 +575,25 @@ class Model(Model_TPMixin, Model_LSMixin):
             x = x.to(torch.bfloat16)
 
         if past_len == 0:
-            link.send_reset(0)
+            # A hop at position 0 opens a new dialogue (or a fully fresh batch): reset the
+            # back's KV for each slot involved, never for a slot another job still uses
+            slot_ids = params.get("two_box_slot_ids")
+            if slot_ids is not None:
+                for slot in dict.fromkeys(int(s) for s in slot_ids.tolist()):
+                    link.send_reset(slot)
+            else:
+                link.send_reset(0)
+        # Batch metadata: prepare_flash_attn always populates params["block_table"] and
+        # params["cache_seqlens"] (the generator's paged tables, or the rectangular identity
+        # tables), so the back mirrors exactly the slots and pages this step used
         link.send_hop(
             x,
             past_len = past_len,
             last_step = last,
             sample_cfg = params.get("two_box_sample_cfg"),
+            cache_seqlens = params.get("cache_seqlens"),
+            block_table = params.get("block_table"),
+            slot_ids = params.get("two_box_slot_ids"),
         )
         if not last:
             return None
