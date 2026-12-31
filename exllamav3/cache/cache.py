@@ -225,6 +225,11 @@ class Cache:
         # load of the model it was attached to at load time.
         self.initialized = False
         self.config = model.config
+        # Two-box node: this cache covers only this node's layer range. Model.setup_two_box()
+        # filters the model's modules before the cache is built, so the KV memory below is
+        # allocated for [0, K) on the front and [K, N) on the back, and nowhere else
+        self.two_box_role = getattr(model, "two_box_role", None)
+        self.split_layer = getattr(model, "split_layer", None)
         self.max_num_tokens = max_num_tokens
 
         if sysmem is False:

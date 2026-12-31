@@ -36,6 +36,14 @@ class Model(Model_TPMixin, Model_LSMixin):
         # prefill waits for what it has issued
         self.pipeline = None
 
+        # Two-box split (setup_two_box, tests/docs/TWO-BOX-ARCHITECTURE.md): this node's role,
+        # the layer index K the model divides at, the total layer count N, and the link to the
+        # other box
+        self.two_box_role = None
+        self.split_layer = None
+        self.link = None
+        self.two_box_num_layers = None
+
         # Index of last layer that affects KV cache, used during prefill
         self.last_kv_module_idx = None
         self.last_kv_module_idx_instance = None
@@ -190,6 +198,106 @@ class Model(Model_TPMixin, Model_LSMixin):
                 self.last_kv_module_idx,
                 inner_count[i] - 1 if i < len(inner) else 0
             )
+
+
+    def setup_two_box(self, role: str, split_layer: int, link = None):
+        """
+        Split this model across the two boxes of a deployment (see
+        tests/docs/TWO-BOX-ARCHITECTURE.md).
+
+        role "front" keeps the embedding and the layers [0, split_layer); role "back" keeps the
+        layers [split_layer, N) plus the final norm and the output head. The kept modules are
+        all this node loads and runs: the front distributes them over its local GPUs with the
+        regular autosplit load, and a Cache built afterwards allocates KV only for them. On the
+        back the kept layers are rebased onto indices 0..N-split_layer-1, so cache attachment,
+        layer maps and the rest of the layer machinery stay self-contained on that node.
+
+        `link` is the Exl3Link to the other box; the front uses it in forward()/prefill() to
+        hop hidden states across (CMD_HOP), the back receives them there.
+
+        Call after Model.from_config() and before the Cache is constructed.
+        """
+
+        assert role in ("front", "back"), f"two-box role must be 'front' or 'back', got {role!r}"
+        assert self.two_box_role is None, "two-box split already applied to this model"
+        assert self.config.layer_map is None and self.config.layer_map_str is None, \
+            "two-box split does not support layer_map yet"
+
+        # Same classification prepare_layer_map uses: prolog = leading modules without a layer
+        # index (the embedding), inner = the indexed transformer layers, epilog = trailing ones
+        # (final norm, output head)
+        prolog, inner, epilog = [], [], []
+        for m in self.modules:
+            if m.layer_idx is None:
+                (prolog if not inner else epilog).append(m)
+            else:
+                inner.append(m)
+
+        assert inner, "two-box split needs a model with indexed transformer layers"
+        assert split_layer is not None and 0 < split_layer < len(inner), \
+            f"split_layer must be within 1..{len(inner) - 1}, got {split_layer}"
+
+        self.two_box_role = role
+        self.split_layer = split_layer
+        self.link = link
+        self.two_box_num_layers = len(inner)
+
+        if role == "front":
+            kept = prolog + inner[:split_layer]
+        else:
+            kept = inner[split_layer:] + epilog
+            # Rebase the kept layers onto 0.. so this node's cache attachment and layer maps
+            # stay self-contained (their original indices K..N-1 belong to the front's numbering)
+            for m in kept:
+                for sm in m:
+                    if sm.layer_idx is not None:
+                        sm.layer_idx -= split_layer
+
+        self.modules = kept
+        self.modules_dict = None
+
+        # Recompute the module indices the run paths key on: the first and last indexed layer
+        # (prefill stops after the last KV layer) and the output head, if this node has one
+        self.first_block_idx = None
+        self.last_kv_module_idx = None
+        self.logit_layer_idx = None
+        for i, m in enumerate(kept):
+            if m.layer_idx is not None:
+                if self.first_block_idx is None:
+                    self.first_block_idx = i
+                self.last_kv_module_idx = i
+            if m.caps.get("logits_output"):
+                self.logit_layer_idx = i
+
+        self.prepare_layer_map()
+        return self
+
+
+    @property
+    def two_box_recv_device(self) -> torch.device | None:
+        """
+        Device the back node's network receive tensor lands on: the device of layer K, the
+        first module this node loaded. Two-box invariant 2 - the hidden state arrives there
+        directly instead of going through cuda:0. None when this is not a back node or nothing
+        is loaded yet.
+        """
+
+        if self.two_box_role == "back" and self.modules and self.modules[0].device is not None:
+            return self.modules[0].device
+        return None
+
+
+    def default_load_shape_dtype(self, chunk_size: int):
+        """
+        Shape and dtype of the dummy state the autosplit loader pushes through each module to
+        measure its transients. A two-box back starts from a hidden state, not token ids: its
+        first module is layer K, which at runtime receives the front's bfloat16 hidden state
+        over the link.
+        """
+
+        if self.two_box_role == "back":
+            return (1, chunk_size, self.config.hidden_size), torch.bfloat16
+        return super().default_load_shape_dtype(chunk_size)
 
 
     @staticmethod
@@ -402,10 +510,15 @@ class Model(Model_TPMixin, Model_LSMixin):
         """
         Run prompt-prefill inference and update cache/recurrent state.
 
-        Inputs are first normalized by the architecture-specific prepare_inputs() hook. If the model is loaded in
-        tensor-parallel mode, execution is dispatched through prefill_tp(), which fans the work out to TP workers
-        and stops at the last module that affects K/V cache state. Otherwise the layer-split path prefill_ls() runs
-        directly in the current process. Both paths advance recurrent states after the forward work completes.
+        Inputs are first normalized by the architecture-specific prepare_inputs() hook. If the
+        model is loaded in tensor-parallel mode, execution is dispatched through prefill_tp(),
+        which fans the work out to TP workers and stops at the last module that affects K/V
+        cache state. Otherwise the layer-split path prefill_ls() runs directly in the current
+        process. Both paths advance recurrent states after the forward work completes.
+
+        Two-box: on the back, input_ids is the front's hidden state (prepare_inputs is skipped);
+        on the front, the hidden state after this node's last layer hops to the back (CMD_HOP)
+        so the back's KV cache fills with the prompt.
         """
         if params is None:
             params = {}
@@ -414,7 +527,10 @@ class Model(Model_TPMixin, Model_LSMixin):
             params["use_lora"] = False
         if self.pipeline is not None:
             self.pipeline.flush()
-        x = self.prepare_inputs(input_ids, params)
+        if self.two_box_role == "back":
+            x = input_ids
+        else:
+            x = self.prepare_inputs(input_ids, params)
         if self.loaded_tp:
             y = self.prefill_tp(x, params, self.last_kv_module_idx_instance, self.modules)
             advance_recurrent_states(input_ids, params, self)
@@ -423,8 +539,55 @@ class Model(Model_TPMixin, Model_LSMixin):
             for m in self._get_prefetch_layers:
                 m.prefetch(x, params)
             y = self.prefill_ls(x, params)
+            if self.two_box_role == "front":
+                self._two_box_hop(y, params, default_last = False)
             advance_recurrent_states(input_ids, params, self)
             return y
+
+
+    def _two_box_hop(self, x: torch.Tensor, params: dict, default_last: bool) -> torch.Tensor | None:
+        """
+        Front-side half of the two-box hop (CMD_HOP): send the hidden state after this node's
+        last layer to the back box and, on a last step (the final prefill chunk or a decode
+        step), take the back's answer - sampled token ids (CMD_TOKEN) when the caller supplied
+        params["two_box_sample_cfg"], raw logits (CMD_LOGITS) otherwise. A hop at past_len 0
+        opens a new dialogue and resets the back's KV cache (CMD_RESET), per the architecture's
+        sequence diagram. past_len comes from params["past_len"] or params["cache_seqlens"],
+        the front being the single scheduler of positions (invariant 1).
+        """
+
+        from ..net.link import Cmd
+
+        link = self.link
+        assert link is not None, "two-box front without a link"
+
+        past_len = params.get("past_len")
+        if past_len is None:
+            cache_seqlens = params.get("cache_seqlens")
+            past_len = int(cache_seqlens[0]) if cache_seqlens is not None else 0
+        last = bool(params.get("return_logits", default_last))
+
+        # The link carries bfloat16; the front's residual stream may be fp32
+        if x.dtype != torch.bfloat16:
+            x = x.to(torch.bfloat16)
+
+        if past_len == 0:
+            link.send_reset(0)
+        link.send_hop(
+            x,
+            past_len = past_len,
+            last_step = last,
+            sample_cfg = params.get("two_box_sample_cfg"),
+        )
+        if not last:
+            return None
+
+        pkt = link.recv_packet(device = self.output_device)
+        while pkt.cmd not in (Cmd.TOKEN, Cmd.LOGITS):
+            pkt = link.recv_packet(device = self.output_device)
+        if pkt.cmd == Cmd.TOKEN:
+            return torch.frombuffer(bytearray(pkt.payload), dtype = torch.int32).view(pkt.bsz, 1).clone()
+        return pkt.tensor
 
 
     @torch.inference_mode
@@ -474,16 +637,22 @@ class Model(Model_TPMixin, Model_LSMixin):
             return ids
         return torch.argmax(logits, dim = -1)
 
-
     @torch.inference_mode
     def forward(self, input_ids: torch.Tensor, params: dict | None = None):
         """
         Run a normal model forward pass for generation or verification.
 
-        After architecture-specific input preparation, tensor-parallel models dispatch through forward_tp() so each
-        worker processes its shard and gathers outputs as needed. Non-TP models use the local layer-split forward
-        path forward_ls(). Recurrent state advancement is shared between the two modes and runs after the selected
-        forward path returns.
+        After architecture-specific input preparation, tensor-parallel models dispatch through
+        forward_tp() so each worker processes its shard and gathers outputs as needed.
+        Non-TP models use the local layer-split forward path forward_ls(). Recurrent state
+        advancement is shared between the two modes and runs after the selected forward path
+        returns.
+
+        Two-box: on the back, input_ids is the front's hidden state (prepare_inputs is skipped)
+        and the return value is this node's logits (or hidden state with params["skip_lm_head"]);
+        on the front, the hidden state after this node's last layer hops to the back
+        (CMD_HOP) and the return value is the back's answer - logits (CMD_LOGITS) or sampled
+        token ids (CMD_TOKEN) on a last step, None on an intermediate prefill chunk.
         """
         if params is None:
             params = {}
@@ -492,7 +661,10 @@ class Model(Model_TPMixin, Model_LSMixin):
             params["use_lora"] = False
         if self.pipeline is not None:
             self.pipeline.flush()
-        x = self.prepare_inputs(input_ids, params)
+        if self.two_box_role == "back":
+            x = input_ids
+        else:
+            x = self.prepare_inputs(input_ids, params)
         if self.loaded_tp:
             y = self.forward_tp(x, params, self.last_kv_module_idx_instance, self.modules)
             advance_recurrent_states(input_ids, params, self)
@@ -501,6 +673,8 @@ class Model(Model_TPMixin, Model_LSMixin):
             for m in self._get_prefetch_layers:
                 m.prefetch(x, params)
             y = self.forward_ls(x, params)
+            if self.two_box_role == "front":
+                y = self._two_box_hop(y, params, default_last = True)
             advance_recurrent_states(input_ids, params, self)
             return y
 

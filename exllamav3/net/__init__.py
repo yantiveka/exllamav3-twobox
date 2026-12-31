@@ -6,6 +6,8 @@ from .link import (
     HEADER,
     FLAG_AUTH,
     FLAG_RESET,
+    FLAG_LAST,
+    FLAG_CFG,
     SOCK_BUF,
     MIN_KEY_BYTES,
 )
@@ -18,6 +20,8 @@ __all__ = [
     "HEADER",
     "FLAG_AUTH",
     "FLAG_RESET",
+    "FLAG_LAST",
+    "FLAG_CFG",
     "SOCK_BUF",
     "MIN_KEY_BYTES",
 ]

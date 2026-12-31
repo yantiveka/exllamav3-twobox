@@ -62,6 +62,11 @@ class PrefillPipeline:
         modules = getattr(model, "fwd_modules", None)
         if not modules or model.loaded_tp or getattr(model.config, "moe_cpu_hosts", None):
             return None
+        # A two-box node hops its hidden state to the other box inside Model.prefill/forward on
+        # the calling thread; the per-device worker threads here would race that hop on the link
+        # socket and bypass it entirely (they run run_section directly)
+        if getattr(model, "two_box_role", None) is not None:
+            return None
         stages = []
         for i, (module, _, _) in enumerate(modules):
             device = torch.device(module.device)

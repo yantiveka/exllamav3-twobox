@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import json
 import os
 import socket
 import struct
@@ -41,10 +42,16 @@ class Cmd(IntEnum):
     CONTROL = 4   # stream control; FLAG_RESET drops sequence state
     PING = 5      # liveness probe; the peer answers it with a PONG
     PONG = 6
+    HOP = 7       # two-box: hidden state handed from the front to the back box
+    RESET = 8     # two-box: open a new dialogue; the back clears the slot's KV cache
+    TOKEN = 9     # two-box: sampled next-token ids, int32 (bsz, 1)
+    LOGITS = 10   # two-box: bfloat16 logits (bsz, 1, vocab) for the debug / KL-test path
 
 
 FLAG_AUTH = 0x01     # payload is followed by a 32-byte HMAC-SHA256 tag
 FLAG_RESET = 0x02    # CONTROL: reset sequence state
+FLAG_LAST = 0x04     # HOP: final prefill chunk or decode step; the back answers with TOKEN/LOGITS
+FLAG_CFG = 0x08      # HOP: payload ends with a u32 length + JSON sample configuration
 
 
 class _Raw(NamedTuple):
@@ -59,8 +66,9 @@ class _Raw(NamedTuple):
 @dataclass
 class Packet:
     """
-    One received packet. TENSOR packets also carry `tensor`, materialized on the device the
-    caller named in recv_packet()
+    One received packet. TENSOR, HOP and LOGITS packets also carry `tensor`, materialized on
+    the device the caller named in recv_packet(); a HOP carrying FLAG_CFG also carries the
+    parsed `sample_cfg`
     """
 
     cmd: Cmd
@@ -70,6 +78,7 @@ class Packet:
     past_len: int
     payload: bytes = b""
     tensor: torch.Tensor | None = None
+    sample_cfg: dict | None = None
 
 
 class Exl3Link:
@@ -341,13 +350,20 @@ class Exl3Link:
         self._send_raw(cmd, flags, payload, bsz = bsz, seq_len = seq_len, past_len = past_len)
 
 
-    def send_tensor(
-        self,
-        t: torch.Tensor,
-        past_len: int = 0,
-        device: torch.device | str | int | None = None,
-        cmd: Cmd = Cmd.TENSOR,
-    ):
+    @staticmethod
+    def _tensor_bytes(t: torch.Tensor, device: torch.device | str | int | None = None) -> bytes:
+        if t.dtype != torch.bfloat16:
+            raise ValueError(f"Exl3Link carries bfloat16 tensors, got {t.dtype}")
+        if t.dim() != 3:
+            raise ValueError(f"Exl3Link expects a 3-D (bsz, seq_len, hidden) tensor, got shape {tuple(t.shape)}")
+        if device is not None:
+            t = t.to(device)
+        return t.contiguous().view(torch.uint8).contiguous().cpu().numpy().tobytes()
+
+
+    def send_tensor(self, t: torch.Tensor, past_len: int = 0,
+                    device: torch.device | str | int | None = None,
+                    cmd: Cmd = Cmd.TENSOR):
         """
         Send a bfloat16 (bsz, seq_len, hidden) tensor. bsz, seq_len and past_len ride in the
         header (past_len typically carries the KV position the state belongs to). If `device`
@@ -355,15 +371,8 @@ class Exl3Link:
         socket reconnects and resends once; on the back a failed send raises.
         """
 
-        if t.dtype != torch.bfloat16:
-            raise ValueError(f"Exl3Link carries bfloat16 tensors, got {t.dtype}")
-        if t.dim() != 3:
-            raise ValueError(f"Exl3Link expects a 3-D (bsz, seq_len, hidden) tensor, got shape {tuple(t.shape)}")
-        if device is not None:
-            t = t.to(device)
-        t = t.contiguous()
+        raw = self._tensor_bytes(t, device)
         bsz, seq_len, _ = t.shape
-        raw = t.view(torch.uint8).contiguous().cpu().numpy().tobytes()
         try:
             self._send_raw(cmd, 0, raw, bsz = bsz, seq_len = seq_len, past_len = past_len)
         except OSError:
@@ -374,17 +383,54 @@ class Exl3Link:
             self._send_raw(cmd, 0, raw, bsz = bsz, seq_len = seq_len, past_len = past_len)
 
 
+    def send_hop(self, t: torch.Tensor, past_len: int = 0, last_step: bool = False,
+                 sample_cfg: dict | None = None):
+        """
+        CMD_HOP: hand a hidden state [bsz, seq_len, hidden] (bfloat16) from the front box to
+        the back box. last_step marks the final prefill chunk or a decode step, so the back
+        answers with a token (sample_cfg given) or raw logits (sample_cfg None). A send that
+        hits a dead socket reconnects and resends once on the front.
+        """
+
+        raw = self._tensor_bytes(t)
+        flags = FLAG_LAST if last_step else 0
+        if sample_cfg is not None:
+            flags |= FLAG_CFG
+            cfg = json.dumps(sample_cfg).encode("utf-8")
+            raw = raw + struct.pack("<I", len(cfg)) + cfg
+        bsz, seq_len, _ = t.shape
+        try:
+            self._send_raw(Cmd.HOP, flags, raw, bsz = bsz, seq_len = seq_len, past_len = past_len)
+        except OSError:
+            if self.role != "front":
+                raise
+            self._connected = False
+            self.connect()
+            self._send_raw(Cmd.HOP, flags, raw, bsz = bsz, seq_len = seq_len, past_len = past_len)
+
+
+    def send_token(self, token_ids: torch.Tensor):
+        """CMD_TOKEN: sampled next-token ids, int32, shape (bsz, 1) or (bsz,)"""
+        t = token_ids.to(torch.int32).reshape(-1, 1).contiguous()
+        self._send_raw(Cmd.TOKEN, 0, t.numpy().tobytes(), bsz = t.shape[0], seq_len = 1)
+
+
+    def send_reset(self, slot_id: int = 0):
+        """CMD_RESET: open a new dialogue; the back clears the KV cache of slot_id"""
+        self._send_raw(Cmd.RESET, 0, struct.pack("<i", slot_id))
+
+
     def recv_packet(
         self,
         device: torch.device | str | int | None = None,
         timeout: float | None = None,
     ) -> Packet:
         """
-        Read the next packet. PINGs are answered with a PONG and skipped. TENSOR packets come
-        back as a bfloat16 (bsz, seq_len, hidden) tensor materialized on `device` (None =
-        CPU); on the back, pass the device the consuming layer lives on - it is not
-        necessarily cuda:0. timeout bounds the wait (None = block); a timeout mid-packet
-        leaves the stream partial, so treat the connection as dead afterwards.
+        Read the next packet. PINGs are answered with a PONG and skipped. TENSOR and HOP
+        packets come back as a bfloat16 (bsz, seq_len, hidden) tensor materialized on
+        `device` (None = CPU); on the back, pass the device the consuming layer lives on - it
+        is not necessarily cuda:0. timeout bounds the wait (None = block); a timeout
+        mid-packet leaves the stream partial, so treat the connection as dead afterwards.
         """
 
         if timeout is not None:
@@ -403,8 +449,15 @@ class Exl3Link:
                     past_len = raw.past_len,
                     payload = raw.payload,
                 )
-                if raw.cmd == Cmd.TENSOR:
-                    pkt.tensor = self._materialize(raw.payload, raw.bsz, raw.seq_len, device)
+                if raw.cmd in (Cmd.TENSOR, Cmd.HOP, Cmd.LOGITS):
+                    payload = raw.payload
+                    if raw.flags & FLAG_CFG:
+                        # Trailing sample configuration: [tensor bytes][u32 len][json]
+                        cfg_len = struct.unpack("<I", payload[-4:])[0]
+                        cut = len(payload) - 4 - cfg_len
+                        pkt.sample_cfg = json.loads(payload[cut : len(payload) - 4].decode("utf-8"))
+                        payload = payload[:cut]
+                    pkt.tensor = self._materialize(payload, raw.bsz, raw.seq_len, device)
                 return pkt
         finally:
             if self._sock is not None:

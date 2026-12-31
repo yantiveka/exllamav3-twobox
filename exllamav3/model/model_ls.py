@@ -699,11 +699,13 @@ class Model_LSMixin(ABC):
     ):
         for h in getattr(self.config, "moe_cpu_hosts", {}).values():
             h.begin_pass()
-        self.run_section(x, params, 0, self.last_kv_end, True)
+        # The hidden state after the last KV layer is returned, not discarded: a two-box front
+        # hops it to the back box (Model._two_box_hop)
+        out = self.run_section(x, params, 0, self.last_kv_end, True)
         hc_flush(params)
         params.pop("_gr_export_next", None)
         del params["prefill"]
-        return None
+        return out
 
 
     def forward_ls(

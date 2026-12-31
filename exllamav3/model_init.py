@@ -93,6 +93,12 @@ def add_args(
     parser.add_argument("-lora", "--lora", action = "append", default = None, help = "Path to PEFT LoRA adapter directory (may be specified multiple times to stack adapters; layer-split mode only)")
     parser.add_argument("-lora_scale", "--lora_scale", type = float, default = 1.0, help = "Additional scaling factor applied to --lora adapter(s) on top of alpha/r (default: 1.0)")
 
+    parser.add_argument("-tb", "--two_box", type = str, default = None, choices = ["front", "back"], help = "Two-box split across two PCs: this node's role. 'front' keeps the embedding and layers [0, split_layer) and drives generation; 'back' keeps layers [split_layer, N) plus the final norm and head and serves them over the link. Requires --split_layer; layer-split mode only")
+    parser.add_argument("-tbl", "--split_layer", type = int, default = None, help = "Two-box split: layer index K where the model divides between the boxes (front keeps [0, K), back keeps [K, N))")
+    parser.add_argument("-tbh", "--back_host", type = str, default = "127.0.0.1", help = "Two-box front: the back node's host (default: 127.0.0.1)")
+    parser.add_argument("-tbp", "--back_port", type = int, default = 25000, help = "Two-box: the link port - the front connects to it, the back listens on it (default: 25000)")
+    parser.add_argument("-tbk", "--key_file", type = str, default = None, help = "Two-box: shared HMAC-SHA256 key file (at least 32 bytes) for the front/back link")
+
 
     if add_sampling_args:
         defs = default_sampling_args if default_sampling_args is not None else {}
@@ -300,6 +306,21 @@ def init(
         component = "mtp" if use_mtp else "text",
     ) if draft_model_dir else None
 
+    # Two-box split: filter this node's modules before the cache is built, so the cache
+    # allocates KV only for this node's layer range ([0, K) on the front, [K, N) on the back)
+    two_box_role = getattr(args, "two_box", None)
+    if two_box_role is not None:
+        assert args.split_layer is not None, "--split_layer is required with --two_box"
+        assert not draft_model_dir, "Two-box split does not support a draft model yet"
+        assert not args.tensor_parallel, "Two-box split is layer-split only"
+        from .net.link import Exl3Link
+        if two_box_role == "front":
+            link = Exl3Link("front", host = args.back_host, port = args.back_port, key_file = args.key_file)
+        else:
+            link = Exl3Link("back", host = "0.0.0.0", port = args.back_port, key_file = args.key_file)
+            link.listen()
+        model.setup_two_box(two_box_role, args.split_layer, link = link)
+
     # Cache
     solospec_extra = 1 if (draft_model and draft_model.caps.get("solospec_draft")) else 0
     ndt_arg = vars(args).get("num_draft_tokens") or 0
@@ -451,6 +472,12 @@ def init(
         draft_model = draft_model,
         **kwargs
     )
+
+    # Two-box front: connect to the back node now, so the warmup passes below can hop their
+    # hidden states. Waits (retrying) until the back is up
+    if two_box_role == "front":
+        printp(not quiet, " -- Two-box front: waiting for the back node...")
+        model.link.connect(retry_interval = 2.0)
 
     # Load LoRA adapter(s) before warmup so warmup allocates LoRA scratch and captures adapted graphs
     lora_dirs = getattr(args, "lora", None)

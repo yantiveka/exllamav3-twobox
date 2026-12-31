@@ -18,6 +18,7 @@ Checks:
   - several tensors in a row keep their order
   - a dead socket triggers the front's automatic reconnect
   - PING / PONG liveness
+  - the two-box hop protocol: CMD_HOP (flags, past_len, sample_cfg), CMD_TOKEN, CMD_RESET
   - (GPU stand only) recv_packet(device="cuda:0") places the tensor on the named device
 """
 
@@ -33,7 +34,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import torch
 
-from exllamav3.net.link import Cmd, Exl3Link, FLAG_AUTH
+from exllamav3.net.link import Cmd, Exl3Link, FLAG_AUTH, FLAG_LAST
 
 
 SHAPE = (1, 16, 4096)
@@ -219,6 +220,50 @@ def test_ping_pong():
         pkt = front.recv_packet(timeout = 5)
         assert pkt.cmd == Cmd.PONG
         th.join(5)
+    finally:
+        _close(front, back)
+
+
+def test_hop_and_token():
+    front, back = _make_pair()
+    try:
+        # Last-step hop with a sample config: the back sees the tensor, past_len, FLAG_LAST
+        # and the parsed cfg
+        t = torch.randn(*SHAPE).to(torch.bfloat16)
+        front.send_hop(t, past_len = 128, last_step = True, sample_cfg = {"temp": 0.7, "top_p": 0.9})
+        pkt = back.recv_packet(timeout = 10)
+        assert pkt.cmd == Cmd.HOP
+        assert pkt.flags & FLAG_LAST
+        assert pkt.past_len == 128
+        assert pkt.tensor is not None
+        assert torch.equal(pkt.tensor, t)
+        assert pkt.sample_cfg == {"temp": 0.7, "top_p": 0.9}
+
+        # Intermediate hop: same wire, no FLAG_LAST, no cfg
+        front.send_hop(t, past_len = 0, last_step = False)
+        pkt = back.recv_packet(timeout = 10)
+        assert pkt.cmd == Cmd.HOP
+        assert not (pkt.flags & FLAG_LAST)
+        assert pkt.sample_cfg is None
+
+        # Token answer, int32 (bsz, 1)
+        front.send_token(torch.tensor([[7]], dtype = torch.int32))
+        pkt = front.recv_packet(timeout = 10)
+        assert pkt.cmd == Cmd.TOKEN
+        assert torch.frombuffer(bytearray(pkt.payload), dtype = torch.int32).tolist() == [7]
+
+        # Logits answer, bf16 (bsz, 1, vocab)
+        logits = torch.randn(1, 1, 64).to(torch.bfloat16)
+        back.send_tensor(logits, cmd = Cmd.LOGITS)
+        pkt = front.recv_packet(timeout = 10)
+        assert pkt.cmd == Cmd.LOGITS
+        assert pkt.tensor is not None
+        assert torch.equal(pkt.tensor, logits)
+
+        # Dialogue reset
+        front.send_reset(0)
+        pkt = back.recv_packet(timeout = 10)
+        assert pkt.cmd == Cmd.RESET
     finally:
         _close(front, back)
 
