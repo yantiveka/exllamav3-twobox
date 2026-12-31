@@ -10,7 +10,9 @@ the Exl3Link TCP transport (see tests/docs/TWO-BOX-ARCHITECTURE.md):
   CMD_HOP     hidden state [bsz, seq, hidden] (bfloat16) from the front:
                 flags=0       intermediate prefill chunk - fill the KV cache, no answer
                 FLAG_LAST     final chunk / decode step - run the head and answer with
-                              CMD_TOKEN (sampled ids) or CMD_LOGITS (raw logits)
+                              CMD_TOKEN (4 bytes per row: the back samples with the hop's
+                              temperature/top_p/top_k/seed sample_cfg) or CMD_LOGITS (the
+                              full bf16 logits, debug / KL-test mode, no sample_cfg)
 
 The front is the single scheduler: past_len arrives with every hop and the back trusts it
 (invariant 1). The receive tensor lands on the device of layer K, not cuda:0 (invariant 2).
@@ -54,6 +56,11 @@ class BackNode:
         assert self.recv_device is not None, "back node: model.load() must run before serving"
         self.kv_position = 0
         self._block_tables = {}
+        # Sampling RNG bookkeeping: a seed in the hop's sample_cfg (or the node default) is
+        # applied at every dialogue boundary, so a fixed seed reproduces a dialogue while the
+        # RNG keeps advancing between the steps of one dialogue
+        self._applied_seed = None
+        self._reseed_pending = True
 
 
     def reset_kv(self):
@@ -64,6 +71,7 @@ class BackNode:
         """
         self.kv_position = 0
         self._block_tables.clear()
+        self._reseed_pending = True
         for t in self.cache.get_all_tensors():
             t.zero_()
 
@@ -110,14 +118,27 @@ class BackNode:
 
     def sample(self, logits: torch.Tensor, cfg: dict | None) -> torch.Tensor:
         """
-        Sample one next token per row from logits [bsz, 1, vocab]. temp <= 0 (the node default)
-        is greedy; top_p < 1 truncates to the nucleus. A CMD_HOP sample_cfg overrides the node
-        defaults for that hop.
+        Sample one next token per row from logits [bsz, 1, vocab] - the production path that
+        answers a CMD_HOP with 4 bytes per row (CMD_TOKEN) instead of the full logits.
+
+        temperature <= 0 (the node default) is greedy; top_k keeps the k largest logits;
+        top_p < 1 truncates to the nucleus. The hop's sample_cfg overrides the node defaults
+        key by key; recognized keys: temperature (alias "temp"), top_p, top_k, seed. A seed is
+        applied at dialogue boundaries (CMD_RESET, link loss), so a fixed seed reproduces a
+        dialogue while consecutive steps stay independent draws.
         """
         bsz = logits.shape[0]
-        cfg = cfg or self.default_cfg or {}
-        temp = float(cfg.get("temp", 0.0))
+        cfg = {**(self.default_cfg or {}), **(cfg or {})}
+        temp = float(cfg.get("temperature", cfg.get("temp", 0.0)))
         top_p = float(cfg.get("top_p", 1.0))
+        top_k = int(cfg.get("top_k", 0))
+        seed = cfg.get("seed")
+        if seed is not None:
+            seed = int(seed)
+            if self._reseed_pending or seed != self._applied_seed:
+                torch.manual_seed(seed)
+                self._applied_seed = seed
+            self._reseed_pending = False
         out = torch.empty(bsz, 1, dtype = torch.int32)
         for r in range(bsz):
             row = logits[r, 0].float()
@@ -125,6 +146,10 @@ class BackNode:
                 out[r, 0] = int(row.argmax())
                 continue
             row = row / temp
+            if top_k > 0:
+                k = min(top_k, row.numel())
+                threshold = torch.topk(row, k).values[-1]
+                row = row.masked_fill(row < threshold, float("-inf"))
             if top_p < 1.0:
                 v, _ = torch.sort(row, descending = True)
                 p = torch.softmax(v, dim = -1)
@@ -197,6 +222,8 @@ def main():
     parser.add_argument("--gpu-split", type = str, default = None, help = "Per-device VRAM budget in GB, comma separated (default: autosplit)")
     parser.add_argument("--temperature", type = float, default = 0.0, help = "Default sampling temperature; 0 = greedy (default: 0.0)")
     parser.add_argument("--top-p", type = float, default = 1.0, help = "Default nucleus top-p (default: 1.0)")
+    parser.add_argument("--top-k", type = int, default = 0, help = "Default top-k truncation, 0 = off (default: 0)")
+    parser.add_argument("--seed", type = int, default = None, help = "Default sampling seed, applied at dialogue boundaries (default: none)")
     parser.add_argument("--load-verbose", action = "store_true", help = "Verbose loading output")
     args = parser.parse_args()
 
@@ -217,7 +244,15 @@ def main():
     )
     model.load(use_per_device = split, progressbar = True, verbose = args.load_verbose)
 
-    node = BackNode(model, cache, link, default_cfg = {"temp": args.temperature, "top_p": args.top_p})
+    node = BackNode(
+        model, cache, link,
+        default_cfg = {
+            "temperature": args.temperature,
+            "top_p": args.top_p,
+            "top_k": args.top_k,
+            "seed": args.seed,
+        },
+    )
     try:
         node.run()
     except KeyboardInterrupt:
