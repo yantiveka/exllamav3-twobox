@@ -236,7 +236,8 @@ def test_hop_and_token():
         assert pkt.flags & FLAG_LAST
         assert pkt.past_len == 128
         assert pkt.tensor is not None
-        assert torch.equal(pkt.tensor, t)
+        assert pkt.tensor.dtype == torch.float32   # the hop wire carries fp32
+        assert torch.equal(pkt.tensor, t.float())
         assert pkt.sample_cfg == {"temp": 0.7, "top_p": 0.9}
 
         # Intermediate hop: same wire, no FLAG_LAST, no cfg

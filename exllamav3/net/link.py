@@ -358,8 +358,6 @@ class Exl3Link:
 
     @staticmethod
     def _tensor_bytes(t: torch.Tensor, device: torch.device | str | int | None = None) -> bytes:
-        if t.dtype != torch.bfloat16:
-            raise ValueError(f"Exl3Link carries bfloat16 tensors, got {t.dtype}")
         if t.dim() < 3:
             raise ValueError(f"Exl3Link expects a tensor of at least 3 dims (bsz, seq_len, ...), got shape {tuple(t.shape)}")
         if device is not None:
@@ -379,6 +377,8 @@ class Exl3Link:
 
         if t.dim() != 3:
             raise ValueError(f"Exl3Link TENSOR/LOGITS packets are 3-D (bsz, seq_len, hidden), got shape {tuple(t.shape)}")
+        if t.dtype != torch.bfloat16:
+            raise ValueError(f"Exl3Link TENSOR/LOGITS packets carry bfloat16, got {t.dtype}")
         raw = self._tensor_bytes(t, device)
         bsz, seq_len, _ = t.shape
         try:
@@ -395,7 +395,7 @@ class Exl3Link:
                  sample_cfg: dict | None = None, cache_seqlens: torch.Tensor | None = None,
                  block_table: torch.Tensor | None = None, slot_ids: torch.Tensor | None = None):
         """
-        CMD_HOP: hand a bfloat16 hidden state of at least 3 dims - (bsz, seq_len, hidden), or
+        CMD_HOP: hand an fp32 hidden state of at least 3 dims - (bsz, seq_len, hidden), or
         (bsz, seq_len, hc_mult, hidden) for hyper-connection stream stacks - from the front box
         to the back box. The dims beyond (bsz, seq_len) ride in the batch metadata as a trailing
         shape, so the back rebuilds the exact tensor. last_step marks the final prefill chunk or
@@ -414,6 +414,9 @@ class Exl3Link:
         A send that hits a dead socket reconnects and resends once on the front.
         """
 
+        # The hop wire carries fp32: hyper-connection stream stacks must stay fp32 through the
+        # back's fused residual kernels, and the front's residual stream is fp32 anyway
+        t = t.float()
         raw = self._tensor_bytes(t)
         flags = FLAG_LAST if last_step else 0
 
@@ -531,7 +534,10 @@ class Exl3Link:
                                     for i in range(n_tail)
                                 ]
                         payload = payload[:cut]
-                    pkt.tensor = self._materialize(payload, raw.bsz, raw.seq_len, tail, device)
+                    pkt.tensor = self._materialize(
+                        payload, raw.bsz, raw.seq_len, tail, device,
+                        dtype = torch.float32 if raw.cmd == Cmd.HOP else torch.bfloat16,
+                    )
                 return pkt
         finally:
             if self._sock is not None:
@@ -548,14 +554,16 @@ class Exl3Link:
         seq_len: int,
         tail: list[int] | None,
         device: torch.device | str | int | None,
+        dtype: torch.dtype = torch.bfloat16,
     ) -> torch.Tensor:
         per_row = bsz * seq_len
-        if per_row <= 0 or len(payload) % (per_row * 2) != 0:
+        itemsize = torch.empty(0, dtype = dtype).element_size()
+        if per_row <= 0 or len(payload) % (per_row * itemsize) != 0:
             raise ValueError(
                 f"Exl3Link: TENSOR payload of {len(payload)} bytes does not fit the header "
                 f"(bsz={bsz}, seq_len={seq_len})"
             )
-        flat = len(payload) // (per_row * 2)
+        flat = len(payload) // (per_row * itemsize)
         if tail:
             prod = 1
             for d in tail:
@@ -569,7 +577,7 @@ class Exl3Link:
         else:
             shape = (bsz, seq_len, flat)
         buf = torch.frombuffer(bytearray(payload), dtype = torch.uint8).clone()
-        t = buf.view(torch.bfloat16).view(shape)
+        t = buf.view(dtype).view(shape)
         if device is not None:
             t = t.to(device)
         return t

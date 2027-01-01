@@ -291,16 +291,16 @@ class Model(Model_TPMixin, Model_LSMixin):
         """
         Shape and dtype of the dummy state the autosplit loader pushes through each module to
         measure its transients. A two-box back starts from a hidden state, not token ids: its
-        first module is layer K, which at runtime receives the front's bfloat16 hidden state
-        over the link. Hyper-connection models (hc_mult) carry stream stacks, so the dummy is
+        first module is layer K, which at runtime receives the front's fp32 hidden state over
+        the link. Hyper-connection models (hc_mult) carry stream stacks, so the dummy is
         (1, chunk, hc_mult, hidden) there.
         """
 
         if self.two_box_role == "back":
             hc = getattr(self.config, "hc_mult", None)
             if hc:
-                return (1, chunk_size, hc, self.config.hidden_size), torch.bfloat16
-            return (1, chunk_size, self.config.hidden_size), torch.bfloat16
+                return (1, chunk_size, hc, self.config.hidden_size), torch.float32
+            return (1, chunk_size, self.config.hidden_size), torch.float32
         return super().default_load_shape_dtype(chunk_size)
 
 
@@ -578,9 +578,9 @@ class Model(Model_TPMixin, Model_LSMixin):
             past_len = int(cache_seqlens[0]) if cache_seqlens is not None else 0
         last = bool(params.get("return_logits", default_last))
 
-        # The link carries bfloat16; the front's residual stream may be fp32
-        if x.dtype != torch.bfloat16:
-            x = x.to(torch.bfloat16)
+        # The hop wire carries fp32: hyper-connection stream stacks must stay fp32 through the
+        # back's fused residual kernels, and the front's residual stream is fp32 anyway
+        x = x.float()
 
         if past_len == 0:
             # A hop at position 0 opens a new dialogue (or a fully fresh batch): reset the
