@@ -1,0 +1,7 @@
+**/.git
+**/__pycache__
+**/*.pyc
+twobox/build
+twobox/*.egg-info
+tabbyAPI-src/build
+tabbyAPI-src/*.egg-info

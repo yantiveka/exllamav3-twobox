@@ -1,0 +1,30 @@
+# Two-box TabbyAPI image: the exllamav3-twobox fork (front/back layer split) + the
+# patched TabbyAPI backend (EXL3_TB_* env vars) + serve_back.py, on top of the
+# offline base image that already carries torch/cu128, the exllamav3_ext build
+# toolchain and TabbyAPI itself.
+#
+# The build context must contain two directories:
+#   twobox/        the exllamav3-twobox fork, including the prebuilt
+#                  exllamav3_ext.cpython-313-x86_64-linux-gnu.so
+#   tabbyAPI-src/  the TabbyAPI sources patched by apply_tabbyapi_two_box.py
+#
+# Build (from the staging dir that holds both):
+#   docker build -f Dockerfile.twobox -t tabbyapi-exl3-twobox:latest .
+FROM tabbyapi-exl3:offline
+
+# Install the fork over the base image's exllamav3 1.7.4 wheel. EXLLAMA_NOCOMPILE
+# makes setup.py skip the nvcc rebuild (setup_kwargs = {}); the prebuilt extension
+# .so copied below provides exllamav3_ext, so no compilation happens here.
+ENV EXLLAMA_NOCOMPILE=1
+COPY twobox /opt/exllamav3-twobox
+RUN /opt/exl3/bin/pip install --no-deps --no-build-isolation --force-reinstall /opt/exllamav3-twobox \
+    && cp /opt/exllamav3-twobox/exllamav3_ext.cpython-313-x86_64-linux-gnu.so \
+       /opt/exl3/lib/python3.13/site-packages/ \
+    && /opt/exl3/bin/python -c "import torch, exllamav3, exllamav3_ext; from exllamav3.net.link import Exl3Link; from exllamav3 import Model; assert hasattr(Model, 'setup_two_box'); print('two-box image OK')"
+
+# The patched TabbyAPI (two-box front support via EXL3_TB_* env vars) replaces the
+# base image's sources. serve_back.py ships inside the twobox copy above.
+COPY tabbyAPI-src /app
+
+WORKDIR /app
+CMD ["/opt/exl3/bin/python", "/app/main.py"]
