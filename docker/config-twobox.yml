@@ -1,0 +1,36 @@
+network:
+  host: 0.0.0.0
+  port: 5000
+  disable_auth: false
+
+logging:
+  log_prompt: true
+  log_generation_params: true
+  log_requests: true
+
+model:
+  model_dir: /models
+  model_name: Qwen4-35B-N20B-A3B-Uncensored-EXL3-SC-4.22bpw-H8-V8-NG8
+  backend: exllamav3
+  inline_model_loading: false
+
+  # Установлено 1 миллион токенов (1048576)
+  max_seq_len: 1048576
+  cache_size: 1048576
+  cache_mode: Q4
+  chunk_size: 512
+
+  vision: true
+  vision_offload: false
+
+  # Режим PP (Pipeline Parallelism / layer-split) на 8 картах:
+  tensor_parallel: false
+  gpu_split_auto: false
+  gpu_split: [9.5, 10.2, 10.2, 10.2]
+
+sampling:
+  override_preset: safe_defaults
+
+developer:
+  cuda_malloc_backend: true
+  uvloop: true

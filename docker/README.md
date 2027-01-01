@@ -17,6 +17,7 @@ TabbyAPI already present). The image replaces the base's `exllamav3` 1.7.4 wheel
 | `.dockerignore` | build-context exclusions |
 | `apply_tabbyapi_two_box.py` | idempotent patch for TabbyAPI's `backends/exllamav3/model.py` |
 | `tabbyapi-model.py.patch` | the resulting unified diff (documentation) |
+| `config-twobox.yml` | reference front-node TabbyAPI config tuned for 1M context on 12 GB cards |
 
 ## Front-node environment variables
 
@@ -68,39 +69,46 @@ docker save tabbyapi-exl3-twobox:latest | \
 
 ## Run
 
+Both containers get `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True` (fights VRAM
+fragmentation from the 1M-token paged cache), and the KV cache is quantized to **Q4 on both
+nodes** so the front and back agree on the cache bitness.
+
 ### Back node (num7) — `serve_back.py`
 
 ```bash
-docker run -d --name two-back --gpus all --ipc=host \
+docker run -d --name two-back-img --gpus all --ipc=host \
   -e PYTHONUNBUFFERED=1 -e CUDA_DEVICE_ORDER=PCI_BUS_ID \
+  -e PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True \
   -p 25000:25000 \
   -v /srv/llm/models/Qwen4-35B-N20B-A3B-Uncensored-EXL3-SC-4.22bpw-H8-V8-NG8:/models/qwen4-exl3:ro \
   -v /srv/llm/exl3.key:/keys/exl3.key:ro \
   -v exl3-triton-cache:/root/.triton \
   tabbyapi-exl3-twobox:latest \
   /opt/exl3/bin/python /opt/exllamav3-twobox/serve_back.py \
-    --model-dir /models/qwen4-exl3 --split-layer 13 \
-    --host 0.0.0.0 --port 25000 --key-file /keys/exl3.key --max-seq-len 16384
+    --model-dir /models/qwen4-exl3 --split-layer 21 \
+    --host 0.0.0.0 --port 25000 --key-file /keys/exl3.key \
+    --max-seq-len 1048576 --cache-mode Q4
 ```
 
-Wait for `-- two-box back: waiting for the front...` in `docker logs two-back`.
+Wait for `-- two-box back: layers [21, 41) + head, cache 1048576 tokens (Q4), listening...`
+then `waiting for the front...` in `docker logs two-back-img`.
 
 ### Front node (num1) — TabbyAPI
 
-`config.yml` must point `model_dir` at the mounted models root and `model_name` at the model
-directory. For a front node restricted to the idle GPUs, set `gpu_split` to one budget per
-visible GPU (or `gpu_split_auto: true`). Example with the split on GPUs 4-7:
+Uses `config-twobox.yml` (a copy of `config.yml` tuned for the front node — see below). The
+split must match the back's `--split-layer`. Example with the front on the idle GPUs 4-7:
 
 ```bash
 docker run -d --name tabbyapi-twobox --gpus all --ipc=host \
   -e CUDA_DEVICE_ORDER=PCI_BUS_ID -e CUDA_VISIBLE_DEVICES=4,5,6,7 \
-  -e EXL3_TB_ROLE=front -e EXL3_TB_SPLIT_LAYER=13 \
+  -e PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True \
+  -e EXL3_TB_ROLE=front -e EXL3_TB_SPLIT_LAYER=21 \
   -e EXL3_TB_HOST=192.168.10.229 -e EXL3_TB_PORT=25000 \
   -e EXL3_TB_KEY_FILE=/keys/exl3.key \
   -p 5001:5000 \
   -v /srv/llm/models:/models:ro \
   -v /srv/llm/exl3.key:/keys/exl3.key:ro \
-  -v /srv/llm/tabbyapi-server/config.yml:/app/config.yml:ro \
+  -v /srv/llm/tabbyapi-server/config-twobox.yml:/app/config.yml:ro \
   -v /srv/llm/tabbyapi-server/api_tokens.yml:/app/api_tokens.yml:ro \
   -v exl3-triton-cache:/root/.triton \
   tabbyapi-exl3-twobox:latest
@@ -109,3 +117,28 @@ docker run -d --name tabbyapi-twobox --gpus all --ipc=host \
 Then `curl http://localhost:5001/v1/chat/completions ...` as with any TabbyAPI server. The
 front connects to the back on the first hop (it retries until the back is up), so either
 node may start first.
+
+## Tuning for a 1M-token context on 12 GB cards
+
+`config-twobox.yml` (derived from `config.yml`, front node):
+
+| Field | Value | Why |
+|---|---|---|
+| `max_seq_len` / `cache_size` | `1048576` | the full 1M context |
+| `cache_mode` | `Q4` | 4-bit KV — the 1M cache costs the least VRAM (Q8 would be ~2x) |
+| `chunk_size` | `512` | bounds the prefill transient; the schema's safe range is 512-4096 |
+| `gpu_split` | `[9.5, 10.2, 10.2, 10.2]` | per-device VRAM budget in GB, leaving ~1.5-2.5 GB headroom per 12 GB card for the CUDA context and activations |
+
+The back's `--cache-mode Q4` must match the front's `cache_mode` (both quantize KV to 4 bits),
+and `--max-seq-len` must be >= the front's `cache_size`.
+
+**RoPE:** the model is natively 1M (`max_position_embeddings: 1048576`, `rope_type: default`,
+`rope_theta: 1e7`, `partial_rotary_factor: 0.25`) — no rope scaling needed.
+
+**Balancing `--split-layer` (K):** the exllamav3 autosplit fills devices sequentially, so the
+two-box VRAM lands on as few cards as the model needs. K is chosen so the front and back hold
+comparable VRAM. For this model (40 transformer blocks + 1 PLE inner layer = 41 inner entries;
+full-attention every 4th block) K=21 gives the front 20 blocks + PLE and the back 20 blocks +
+head, 5 full-attention (KV-cache) layers each side — measured ~15.4 GB on the front node vs
+~15.5 GB on the back node. Adjust K if the card counts differ: more layers on the node with
+more free VRAM.
