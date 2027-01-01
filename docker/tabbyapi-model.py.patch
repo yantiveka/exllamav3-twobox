@@ -1,0 +1,52 @@
+--- a/backends/exllamav3/model.py
++++ b/backends/exllamav3/model.py
+@@ -2,6 +2,7 @@
+ from collections import OrderedDict
+ from dataclasses import dataclass
+ import gc
++import os
+ import inspect
+ import pathlib
+ import re
+@@ -369,6 +370,28 @@
+             layer_map=kwargs.get("layer_map"),
+         )
+         self.model = Model.from_config(self.config)
++
++        # Two-box split (env-driven): EXL3_TB_ROLE=front + EXL3_TB_SPLIT_LAYER=K keeps
++        # only the embedding and layers [0, K) on this node and links it to the back box
++        # serving layers [K, N) + head over TCP. The link connects after the model load
++        # (see load_model_sync), so the warmup passes can hop hidden states to it.
++        self.tb_link = None
++        _tb_role = os.environ.get("EXL3_TB_ROLE")
++        if _tb_role:
++            from exllamav3.net.link import Exl3Link
++            _tb_link = Exl3Link(
++                _tb_role,
++                host = os.environ.get("EXL3_TB_HOST", "127.0.0.1"),
++                port = int(os.environ.get("EXL3_TB_PORT", "25000")),
++                key_file = os.environ.get("EXL3_TB_KEY_FILE") or None,
++            )
++            self.model.setup_two_box(
++                _tb_role,
++                int(os.environ.get("EXL3_TB_SPLIT_LAYER", "0")),
++                link = _tb_link,
++            )
++            if _tb_role == "front":
++                self.tb_link = _tb_link
+         self.tokenizer = Tokenizer.from_config(self.config)
+         self.bos_token_id = self.find_bos_token()
+ 
+@@ -1437,6 +1460,12 @@
+             if value:
+                 yield value
+ 
++        # Two-box front: connect to the back node now that this node's layers are loaded.
++        # This runs inside the load threadpool; the warmup passes that follow hop their
++        # hidden states to the back over this link
++        if getattr(self, "tb_link", None) is not None:
++            self.tb_link.connect()
++
+     async def create_generator(self):
+         """
+         Create and save a Exllama generator class.
