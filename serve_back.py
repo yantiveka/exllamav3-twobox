@@ -40,6 +40,7 @@ sys.path.append(os.path.dirname(os.path.abspath(__file__)))
 import torch
 
 from exllamav3 import Cache, Config, Model
+from exllamav3.cache import CacheLayer_quant
 from exllamav3.constants import PAGE_SIZE
 from exllamav3.net.link import Cmd, Exl3Link, FLAG_LAST
 
@@ -346,6 +347,7 @@ def main():
     parser.add_argument("--key-file", type = str, default = None, help = "Shared HMAC-SHA256 key file (at least 32 bytes)")
     parser.add_argument("--max-seq-len", type = int, default = 8192, help = "KV cache capacity in tokens (default: 8192)")
     parser.add_argument("--gpu-split", type = str, default = None, help = "Per-device VRAM budget in GB, comma separated (default: autosplit)")
+    parser.add_argument("--cache-mode", type = str, default = "FP16", help = "KV cache quantization for the global-attention layers: FP16, Q4, Q6 or Q8. Set it to the front node's cache_mode so both sides quantize KV identically (default: FP16)")
     parser.add_argument("--temperature", type = float, default = 0.0, help = "Default sampling temperature; 0 = greedy (default: 0.0)")
     parser.add_argument("--top-p", type = float, default = 1.0, help = "Default nucleus top-p (default: 1.0)")
     parser.add_argument("--top-k", type = int, default = 0, help = "Default top-k truncation, 0 = off (default: 0)")
@@ -358,7 +360,16 @@ def main():
     model.setup_two_box("back", args.split_layer)
 
     max_num_tokens = ((args.max_seq_len + PAGE_SIZE - 1) // PAGE_SIZE) * PAGE_SIZE
-    cache = Cache(model, max_num_tokens = max_num_tokens)
+    # Match the front node's cache_mode so both sides quantize KV identically; Q4/Q6/Q8 map
+    # to CacheLayer_quant with that many bits per key/value element, FP16 keeps the default
+    cache_mode = args.cache_mode.upper()
+    cache_kwargs = {}
+    if cache_mode in ("Q4", "Q6", "Q8"):
+        bits = int(cache_mode[1])
+        cache_kwargs = {"layer_type": CacheLayer_quant, "k_bits": bits, "v_bits": bits}
+    elif cache_mode != "FP16":
+        raise ValueError(f"--cache-mode must be FP16, Q4, Q6 or Q8, got {args.cache_mode!r}")
+    cache = Cache(model, max_num_tokens = max_num_tokens, **cache_kwargs)
 
     link = Exl3Link("back", host = args.host, port = args.port, key_file = args.key_file)
     link.listen()
@@ -366,7 +377,7 @@ def main():
     split = [float(s) for s in args.gpu_split.split(",")] if args.gpu_split else None
     print(
         f" -- two-box back: layers [{args.split_layer}, {model.two_box_num_layers}) + head, "
-        f"cache {max_num_tokens} tokens, listening on {args.host}:{link.port}"
+        f"cache {max_num_tokens} tokens ({cache_mode}), listening on {args.host}:{link.port}"
     )
     model.load(use_per_device = split, progressbar = True, verbose = args.load_verbose)
 
