@@ -66,20 +66,24 @@ def run_reference(model_dir: str, prompt_ids: torch.Tensor, n_steps: int,
     cache = Cache(model, max_num_tokens = cache_size)
     model.load(use_per_device = _split(gpu_split), progressbar = True)
 
+    # Recurrent models (GDN / linear attention) carry state across steps: one state per run,
+    # advanced by every prefill and forward. Plain models run without it
+    rs = [cache.get_new_state()] if model.recurrent_state_cls is not None else None
+
     logits = []
-    model.prefill(
-        input_ids = prompt_ids[:, :-1],
-        params = {"attn_mode": "flash_attn", "cache": cache, "past_len": 0,
-                  "batch_shape": (1, cache_size)},
-    )
+    params = {"attn_mode": "flash_attn", "cache": cache, "past_len": 0,
+              "batch_shape": (1, cache_size)}
+    if rs is not None:
+        params["recurrent_states"] = rs
+    model.prefill(input_ids = prompt_ids[:, :-1], params = params)
     cur = prompt_ids[:, -1:]
     past = prompt_ids.shape[1] - 1
     for _ in range(n_steps):
-        out = model.forward(
-            input_ids = cur,
-            params = {"attn_mode": "flash_attn", "cache": cache, "past_len": past,
-                      "batch_shape": (1, cache_size)},
-        )
+        params = {"attn_mode": "flash_attn", "cache": cache, "past_len": past,
+                  "batch_shape": (1, cache_size)}
+        if rs is not None:
+            params["recurrent_states"] = rs
+        out = model.forward(input_ids = cur, params = params)
         lg = out[0, -1].float().cpu()
         logits.append(lg)
         cur = lg.argmax().view(1, 1)
@@ -122,20 +126,24 @@ def run_two_box(model_dir: str, prompt_ids: torch.Tensor, n_steps: int,
     front_model.load(use_per_device = _split(gpu_split), progressbar = True)
     front_model.link.connect()
 
+    # The front carries the recurrent state across steps, exactly as phase A does; the back
+    # node maintains its own per-slot states from the hop metadata
+    rs = [front_cache.get_new_state()] if front_model.recurrent_state_cls is not None else None
+
     logits = []
-    front_model.prefill(
-        input_ids = prompt_ids[:, :-1],
-        params = {"attn_mode": "flash_attn", "cache": front_cache, "past_len": 0,
-                  "batch_shape": (1, cache_size)},
-    )
+    params = {"attn_mode": "flash_attn", "cache": front_cache, "past_len": 0,
+              "batch_shape": (1, cache_size)}
+    if rs is not None:
+        params["recurrent_states"] = rs
+    front_model.prefill(input_ids = prompt_ids[:, :-1], params = params)
     cur = prompt_ids[:, -1:]
     past = prompt_ids.shape[1] - 1
     for _ in range(n_steps):
-        out = front_model.forward(
-            input_ids = cur,
-            params = {"attn_mode": "flash_attn", "cache": front_cache, "past_len": past,
-                      "batch_shape": (1, cache_size)},
-        )
+        params = {"attn_mode": "flash_attn", "cache": front_cache, "past_len": past,
+                  "batch_shape": (1, cache_size)}
+        if rs is not None:
+            params["recurrent_states"] = rs
+        out = front_model.forward(input_ids = cur, params = params)
         lg = out[0, -1].float().cpu()
         logits.append(lg)
         cur = lg.argmax().view(1, 1)

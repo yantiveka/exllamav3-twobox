@@ -67,6 +67,10 @@ class BackNode:
         self.slot_pages = {}
         self.page_uses = {}
         self.max_hop_bsz = 0
+        # Recurrent models (GDN/linear attention): one state object per slot (job), mirroring
+        # the front's per-job recurrent state. The pools live in this node's cache; states are
+        # created on a slot's first hop and freed on its CMD_RESET / a link loss
+        self.slot_states = {}
         # Sampling RNG bookkeeping: a seed in the hop's sample_cfg (or the node default) is
         # applied at every dialogue boundary, so a fixed seed reproduces a dialogue while the
         # RNG keeps advancing between the steps of one dialogue
@@ -93,6 +97,9 @@ class BackNode:
                     del self.page_uses[p]
                 for t in self.cache.get_all_tensors():
                     t[p].zero_()
+        st = self.slot_states.pop(slot, None)
+        if st is not None:
+            st.free()
         self._reseed_pending = True
 
 
@@ -106,6 +113,9 @@ class BackNode:
         self._block_tables.clear()
         self.slot_pages.clear()
         self.page_uses.clear()
+        for st in self.slot_states.values():
+            st.free()
+        self.slot_states.clear()
         self._reseed_pending = True
         for t in self.cache.get_all_tensors():
             t.zero_()
@@ -262,6 +272,19 @@ class BackNode:
         else:
             # Single-row hop without metadata: the stage-2 identity layout at past_len
             params = self.params_for(bsz, seq_len, past_len)
+        # Recurrent models: carry one state per slot (job), mirroring the front's per-job
+        # recurrent state; Model.forward/prefill prepares the slot tensors and advances the
+        # states by this hop's seq_len
+        if self.model.recurrent_state_cls is not None and pkt.slot_ids is not None:
+            rs = []
+            for r in range(bsz):
+                slot = int(pkt.slot_ids[r])
+                st = self.slot_states.get(slot)
+                if st is None:
+                    st = self.cache.get_new_state()
+                    self.slot_states[slot] = st
+                rs.append(st)
+            params["recurrent_states"] = rs
         if pkt.flags & FLAG_LAST:
             # Final prefill chunk or decode step: run the head on the last position. With a
             # sample_cfg the back samples and answers with CMD_TOKEN (production, 4 bytes per

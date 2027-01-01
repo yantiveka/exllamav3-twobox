@@ -360,8 +360,8 @@ class Exl3Link:
     def _tensor_bytes(t: torch.Tensor, device: torch.device | str | int | None = None) -> bytes:
         if t.dtype != torch.bfloat16:
             raise ValueError(f"Exl3Link carries bfloat16 tensors, got {t.dtype}")
-        if t.dim() != 3:
-            raise ValueError(f"Exl3Link expects a 3-D (bsz, seq_len, hidden) tensor, got shape {tuple(t.shape)}")
+        if t.dim() < 3:
+            raise ValueError(f"Exl3Link expects a tensor of at least 3 dims (bsz, seq_len, ...), got shape {tuple(t.shape)}")
         if device is not None:
             t = t.to(device)
         return t.contiguous().view(torch.uint8).contiguous().cpu().numpy().tobytes()
@@ -377,6 +377,8 @@ class Exl3Link:
         socket reconnects and resends once; on the back a failed send raises.
         """
 
+        if t.dim() != 3:
+            raise ValueError(f"Exl3Link TENSOR/LOGITS packets are 3-D (bsz, seq_len, hidden), got shape {tuple(t.shape)}")
         raw = self._tensor_bytes(t, device)
         bsz, seq_len, _ = t.shape
         try:
@@ -393,9 +395,12 @@ class Exl3Link:
                  sample_cfg: dict | None = None, cache_seqlens: torch.Tensor | None = None,
                  block_table: torch.Tensor | None = None, slot_ids: torch.Tensor | None = None):
         """
-        CMD_HOP: hand a hidden state [bsz, seq_len, hidden] (bfloat16) from the front box to
-        the back box. last_step marks the final prefill chunk or a decode step, so the back
-        answers with a token (sample_cfg given) or raw logits (sample_cfg None).
+        CMD_HOP: hand a bfloat16 hidden state of at least 3 dims - (bsz, seq_len, hidden), or
+        (bsz, seq_len, hc_mult, hidden) for hyper-connection stream stacks - from the front box
+        to the back box. The dims beyond (bsz, seq_len) ride in the batch metadata as a trailing
+        shape, so the back rebuilds the exact tensor. last_step marks the final prefill chunk or
+        a decode step, so the back answers with a token (sample_cfg given) or raw logits
+        (sample_cfg None).
 
         cache_seqlens ([bsz] int32), block_table ([bsz, max_blocks] int32) and slot_ids
         ([bsz] int32, defaults to row indices) ride along as batch metadata when given
@@ -431,6 +436,13 @@ class Exl3Link:
             meta_bytes += slot_ids.contiguous().cpu().numpy().tobytes()
             meta_bytes += cache_seqlens.contiguous().cpu().numpy().tobytes()
             meta_bytes += block_table.contiguous().cpu().numpy().tobytes()
+            # Trailing shape beyond (bsz, seq_len): a plain hidden state carries one dim,
+            # hyper-connection streams carry e.g. (hc_mult, hidden). The receiver rebuilds the
+            # tensor as (bsz, seq_len, *tail)
+            tail = t.shape[2:]
+            meta_bytes += struct.pack("<I", len(tail))
+            for d in tail:
+                meta_bytes += struct.pack("<I", int(d))
 
         if cfg_bytes or meta_bytes:
             raw = raw + cfg_bytes + meta_bytes + struct.pack("<II", len(cfg_bytes), len(meta_bytes))
@@ -488,6 +500,7 @@ class Exl3Link:
                 )
                 if raw.cmd in (Cmd.TENSOR, Cmd.HOP, Cmd.LOGITS):
                     payload = raw.payload
+                    tail = None
                     if raw.cmd == Cmd.HOP and (raw.flags & (FLAG_CFG | FLAG_META)):
                         # Optional sections, self-delimiting via the 8-byte trailer:
                         # [tensor][cfg json][meta][u32 cfg_len][u32 meta_len]
@@ -505,10 +518,20 @@ class Exl3Link:
                             pkt.cache_seqlens = torch.frombuffer(bytearray(meta[off : off + n]), dtype = torch.int32).clone()
                             off += n
                             pkt.block_table = torch.frombuffer(
-                                bytearray(meta[off :]), dtype = torch.int32
+                                bytearray(meta[off : off + raw.bsz * max_blocks * 4]), dtype = torch.int32
                             ).view(raw.bsz, max_blocks).clone()
+                            off += raw.bsz * max_blocks * 4
+                            # Optional trailing-shape section [u32 n_tail][u32 dims...]; absent
+                            # for old senders, in which case the tensor is plain 3-D
+                            if off + 4 <= len(meta):
+                                n_tail = struct.unpack("<I", meta[off : off + 4])[0]
+                                off += 4
+                                tail = [
+                                    struct.unpack("<I", meta[off + 4 * i : off + 4 * i + 4])[0]
+                                    for i in range(n_tail)
+                                ]
                         payload = payload[:cut]
-                    pkt.tensor = self._materialize(payload, raw.bsz, raw.seq_len, device)
+                    pkt.tensor = self._materialize(payload, raw.bsz, raw.seq_len, tail, device)
                 return pkt
         finally:
             if self._sock is not None:
@@ -523,6 +546,7 @@ class Exl3Link:
         payload: bytes,
         bsz: int,
         seq_len: int,
+        tail: list[int] | None,
         device: torch.device | str | int | None,
     ) -> torch.Tensor:
         per_row = bsz * seq_len
@@ -531,9 +555,21 @@ class Exl3Link:
                 f"Exl3Link: TENSOR payload of {len(payload)} bytes does not fit the header "
                 f"(bsz={bsz}, seq_len={seq_len})"
             )
-        hidden = len(payload) // (per_row * 2)
+        flat = len(payload) // (per_row * 2)
+        if tail:
+            prod = 1
+            for d in tail:
+                prod *= d
+            if prod != flat:
+                raise ValueError(
+                    f"Exl3Link: trailing shape {tuple(tail)} does not match the payload "
+                    f"({flat} elements per row)"
+                )
+            shape = (bsz, seq_len, *tail)
+        else:
+            shape = (bsz, seq_len, flat)
         buf = torch.frombuffer(bytearray(payload), dtype = torch.uint8).clone()
-        t = buf.view(torch.bfloat16).view(bsz, seq_len, hidden)
+        t = buf.view(torch.bfloat16).view(shape)
         if device is not None:
             t = t.to(device)
         return t

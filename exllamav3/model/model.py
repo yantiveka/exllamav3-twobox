@@ -10,7 +10,7 @@ from .model_tp import Model_TPMixin
 from .model_ls import Model_LSMixin
 from .moe_cpu_affinity import sync_host_torch_threads
 from ..util.tensor import g_tensor_cache
-from ..cache.recurrent_util import advance_recurrent_states
+from ..cache.recurrent_util import advance_recurrent_states, prepare_for_recurrence
 
 class Model(Model_TPMixin, Model_LSMixin):
 
@@ -292,10 +292,14 @@ class Model(Model_TPMixin, Model_LSMixin):
         Shape and dtype of the dummy state the autosplit loader pushes through each module to
         measure its transients. A two-box back starts from a hidden state, not token ids: its
         first module is layer K, which at runtime receives the front's bfloat16 hidden state
-        over the link.
+        over the link. Hyper-connection models (hc_mult) carry stream stacks, so the dummy is
+        (1, chunk, hc_mult, hidden) there.
         """
 
         if self.two_box_role == "back":
+            hc = getattr(self.config, "hc_mult", None)
+            if hc:
+                return (1, chunk_size, hc, self.config.hidden_size), torch.bfloat16
             return (1, chunk_size, self.config.hidden_size), torch.bfloat16
         return super().default_load_shape_dtype(chunk_size)
 
@@ -528,7 +532,11 @@ class Model(Model_TPMixin, Model_LSMixin):
         if self.pipeline is not None:
             self.pipeline.flush()
         if self.two_box_role == "back":
+            # The back receives the front's hidden state, not token ids: no embedding lookup,
+            # but recurrent layers (GDN/linear attention) still need their slot tensors built
+            # from the per-slot states the back node carries
             x = input_ids
+            prepare_for_recurrence(input_ids, params, self)
         else:
             x = self.prepare_inputs(input_ids, params)
         if self.loaded_tp:
@@ -678,7 +686,11 @@ class Model(Model_TPMixin, Model_LSMixin):
         if self.pipeline is not None:
             self.pipeline.flush()
         if self.two_box_role == "back":
+            # The back receives the front's hidden state, not token ids: no embedding lookup,
+            # but recurrent layers (GDN/linear attention) still need their slot tensors built
+            # from the per-slot states the back node carries
             x = input_ids
+            prepare_for_recurrence(input_ids, params, self)
         else:
             x = self.prepare_inputs(input_ids, params)
         if self.loaded_tp:

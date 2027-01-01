@@ -85,7 +85,9 @@ def advance_recurrent_states(input_ids: torch.Tensor, params: dict, model):
     rs = params.get("recurrent_states")
     history = params.get("recurrent_history")
     if rs:
-        bsz, seqlen = input_ids.shape
+        # A two-box back advances states over the front's hidden state, which carries extra
+        # trailing dims (hyper-connection stream stacks) beyond (bsz, seq_len)
+        bsz, seqlen = input_ids.shape[:2]
         assert len(rs) == bsz
         step = params.get("recurrent_spec_step") if history else None
         for i, r in enumerate(rs):
