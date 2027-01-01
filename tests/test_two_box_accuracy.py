@@ -67,8 +67,13 @@ def run_reference(model_dir: str, prompt_ids: torch.Tensor, n_steps: int,
     model.load(use_per_device = _split(gpu_split), progressbar = True)
 
     # Recurrent models (GDN / linear attention) carry state across steps: one state per run,
-    # advanced by every prefill and forward. Plain models run without it
-    rs = [cache.get_new_state()] if model.recurrent_state_cls is not None else None
+    # advanced by every prefill and forward. Plain models run without it. State creation clears
+    # the cache's recurrent tensors in place, so it runs under inference mode, exactly like the
+    # Generator does
+    rs = None
+    if model.recurrent_state_cls is not None:
+        with torch.inference_mode():
+            rs = [cache.get_new_state()]
 
     logits = []
     params = {"attn_mode": "flash_attn", "cache": cache, "past_len": 0,
@@ -128,7 +133,10 @@ def run_two_box(model_dir: str, prompt_ids: torch.Tensor, n_steps: int,
 
     # The front carries the recurrent state across steps, exactly as phase A does; the back
     # node maintains its own per-slot states from the hop metadata
-    rs = [front_cache.get_new_state()] if front_model.recurrent_state_cls is not None else None
+    rs = None
+    if front_model.recurrent_state_cls is not None:
+        with torch.inference_mode():
+            rs = [front_cache.get_new_state()]
 
     logits = []
     params = {"attn_mode": "flash_attn", "cache": front_cache, "past_len": 0,

@@ -281,7 +281,10 @@ class BackNode:
                 slot = int(pkt.slot_ids[r])
                 st = self.slot_states.get(slot)
                 if st is None:
-                    st = self.cache.get_new_state()
+                    # Creating a state clears the cache's recurrent tensors in place; the
+                    # Generator does this under inference mode too
+                    with torch.inference_mode():
+                        st = self.cache.get_new_state()
                     self.slot_states[slot] = st
                 rs.append(st)
             params["recurrent_states"] = rs
