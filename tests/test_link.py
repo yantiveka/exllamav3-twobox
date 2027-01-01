@@ -246,8 +246,8 @@ def test_hop_and_token():
         assert not (pkt.flags & FLAG_LAST)
         assert pkt.sample_cfg is None
 
-        # Token answer, int32 (bsz, 1)
-        front.send_token(torch.tensor([[7]], dtype = torch.int32))
+        # Token answer, int32 (bsz, 1): the back answers the front's hop with it
+        back.send_token(torch.tensor([[7]], dtype = torch.int32))
         pkt = front.recv_packet(timeout = 10)
         assert pkt.cmd == Cmd.TOKEN
         assert torch.frombuffer(bytearray(pkt.payload), dtype = torch.int32).tolist() == [7]
