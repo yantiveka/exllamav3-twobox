@@ -469,7 +469,15 @@ class Exl3Link:
 
     def send_reset(self, slot_id: int = 0):
         """CMD_RESET: open a new dialogue; the back clears the KV cache of slot_id"""
-        self._send_raw(Cmd.RESET, 0, struct.pack("<i", slot_id))
+        payload = struct.pack("<i", slot_id)
+        try:
+            self._send_raw(Cmd.RESET, 0, payload)
+        except OSError:
+            if self.role != "front":
+                raise
+            self._connected = False
+            self.connect()
+            self._send_raw(Cmd.RESET, 0, payload)
 
 
     def recv_packet(
