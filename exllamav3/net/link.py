@@ -450,7 +450,7 @@ class Exl3Link:
         if cfg_bytes or meta_bytes:
             raw = raw + cfg_bytes + meta_bytes + struct.pack("<II", len(cfg_bytes), len(meta_bytes))
 
-        bsz, seq_len, _ = t.shape
+        bsz, seq_len = t.shape[0], t.shape[1]
         try:
             self._send_raw(Cmd.HOP, flags, raw, bsz = bsz, seq_len = seq_len, past_len = past_len)
         except OSError:
