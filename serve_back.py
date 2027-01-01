@@ -293,11 +293,12 @@ class BackNode:
             # sample_cfg the back samples and answers with CMD_TOKEN (production, 4 bytes per
             # row); without one it answers with the raw logits (CMD_LOGITS, debug / KL test)
             params["last_tokens_only"] = 1
-            logits = self.model.forward(x, params)          # [bsz, 1, vocab]
+            logits = self.model.forward(x, params)          # [bsz, 1, vocab], half
             if pkt.sample_cfg is not None:
                 self.link.send_token(self.sample(logits, pkt.sample_cfg))
             else:
-                self.link.send_tensor(logits, cmd = Cmd.LOGITS)
+                # The logits wire carries bfloat16 (the diagram's CMD_LOGITS format)
+                self.link.send_tensor(logits.to(torch.bfloat16), cmd = Cmd.LOGITS)
         else:
             # Intermediate prefill chunk: fill the KV cache, no answer
             self.model.prefill(x, params)
