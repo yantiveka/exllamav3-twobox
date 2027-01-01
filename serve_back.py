@@ -88,15 +88,17 @@ class BackNode:
         """
         pages = self.slot_pages.pop(slot, None)
         if pages:
-            for p in pages:
-                users = self.page_uses.get(p)
-                if users is not None:
-                    users.discard(slot)
-                    if users:
-                        continue
-                    del self.page_uses[p]
-                for t in self.cache.get_all_tensors():
-                    t[p].zero_()
+            # The cache tensors are inference tensors; zeroing them in place needs InferenceMode
+            with torch.inference_mode():
+                for p in pages:
+                    users = self.page_uses.get(p)
+                    if users is not None:
+                        users.discard(slot)
+                        if users:
+                            continue
+                        del self.page_uses[p]
+                    for t in self.cache.get_all_tensors():
+                        t[p].zero_()
         st = self.slot_states.pop(slot, None)
         if st is not None:
             st.free()
@@ -117,8 +119,9 @@ class BackNode:
             st.free()
         self.slot_states.clear()
         self._reseed_pending = True
-        for t in self.cache.get_all_tensors():
-            t.zero_()
+        with torch.inference_mode():
+            for t in self.cache.get_all_tensors():
+                t.zero_()
 
 
     def _block_table(self, bsz: int) -> torch.Tensor:
